@@ -15,7 +15,12 @@ What changed vs remote_slam.py:
     identical to remote_slam.py.
 """
 
+import argparse
+import json
 import math
+import os
+import socket as _socket
+import subprocess as _viz_sp
 import sys
 import time
 
@@ -24,16 +29,46 @@ import ydlidar
 from Rosmaster_Lib import Rosmaster
 
 from apf import apf
+from metrics_recorder import MetricsRecorder
+
+# ── CLI arguments ─────────────────────────────────────────────────────────
+_parser = argparse.ArgumentParser()
+_parser.add_argument("--trial",    type=int,   default=1,                    help="Trial number")
+_parser.add_argument("--corridor", type=str,   default="unknown",            help="Corridor type e.g. parallel_40cm")
+_parser.add_argument("--output",   type=str,   default="metrics_log.csv",    help="CSV output file")
+_args = _parser.parse_args()
+
+# ── Live visualiser (viz_plot.py) — launched automatically ────────────────────
+_viz_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "viz_plot.py")
+_viz_proc = _viz_sp.Popen([sys.executable, _viz_script])
 
 # narrow.py lives in Archive/
 sys.path.insert(0, "Archive")
 from narrow import channel_width, compute_log_edge_detection, get_scan_data
 
 # ── Lidar setup ───────────────────────────────────────────────────────────
-ports = ydlidar.lidarPortList()
-port = "/dev/ydlidar"
-for key, value in ports.items():
-    port = value
+# Pick the port whose USB chip is Silicon Labs CP2102 (vendor 10c4) —
+# that is the YDLidar TG30.  The CH340 device (vendor 1a86) is the
+# Rosmaster base controller and must NOT be used here.
+import glob as _glob, subprocess as _sp
+
+def _find_lidar_port():
+    for dev in sorted(_glob.glob("/dev/ttyUSB*")):
+        try:
+            info = _sp.check_output(["udevadm", "info", dev], text=True)
+            if "10c4" in info:   # Silicon Labs CP2102 = YDLidar TG30
+                return dev
+        except Exception:
+            pass
+    # Fallback: use ydlidar's own scanner, skip the Rosmaster port
+    _ports = ydlidar.lidarPortList()
+    _port = "/dev/ttyUSB0"
+    for _, v in _ports.items():
+        if v != "/dev/myserial" and "ttyUSB1" not in v and v.startswith("/dev/tty"):
+            _port = v
+    return _port
+
+port = _find_lidar_port()
 
 laser = ydlidar.CYdLidar()
 laser.setlidaropt(ydlidar.LidarPropSerialPort, port)
@@ -54,6 +89,9 @@ lidar_init = laser.initialize() and laser.turnOn()
 bot = Rosmaster()
 bot.create_receive_threading()
 
+# ── Telemetry socket (viz_server.py listens on UDP :5001) ─────────────────
+_viz_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+
 position = np.array([0.0, 0.0, 90.0])  # [x, y, yaw]
 
 bot.get_motor_encoder()
@@ -73,21 +111,24 @@ q_star              = 0.8
 repulse_strength    = 9
 d_star_goal         = 0.8
 attractive_strength = 100
-goal_position       = [0.0, 1.5]
+goal_position       = [0.0, 2.5]
+GOAL_THRESHOLD      = 0.15  # metres — robot stops when within this distance
 
 # ── Traversability parameters ─────────────────────────────────────────────
-ROBOT_WIDTH_M = 0.33   # physical robot width in metres — adjust if needed
+ROBOT_WIDTH_M = 0.19   # physical robot width in metres
+SAFETY_MARGIN = 0.05   # 5 cm buffer (paper: w_robot + 0.05 m)
+TRAVERSE_THRESHOLD = ROBOT_WIDTH_M + SAFETY_MARGIN  # 0.24 m
 WIDTH_WINDOW  = 10     # rolling average window (same as narrow.py default)
 LOG_SIGMA     = 0.5    # LoG smoothing sigma  (matches narrow.py)
 LOG_THRESHOLD = 0.05   # LoG edge strength threshold (matches narrow.py)
 DISTANCE_MAX  = 3.0    # max range considered for width estimation (metres)
 
 _width_history: list = []
-_last_width: float | None = None
+_last_width = None
 
 
 # ── Width estimation ──────────────────────────────────────────────────────
-def estimate_corridor_width(scan) -> float | None:
+def estimate_corridor_width(scan):
     """
     Estimate corridor width from the current scan using narrow.py functions.
 
@@ -127,7 +168,7 @@ def estimate_corridor_width(scan) -> float | None:
 
 
 # ── Binary traversability switch ──────────────────────────────────────────
-def get_repulse_strength(width: float | None) -> float:
+def get_repulse_strength(width):
     """
     Binary switch — the core contribution.
 
@@ -136,7 +177,7 @@ def get_repulse_strength(width: float | None) -> float:
 
     There is no continuous gain tuning here; the decision is discrete.
     """
-    if width is not None and width > ROBOT_WIDTH_M:
+    if width is not None and width > TRAVERSE_THRESHOLD:
         return 0.0           # passage is safe: disable wall repulsion
     return repulse_strength  # obstacle / too narrow / no data: full repulsion
 
@@ -214,40 +255,103 @@ def deadreckoning() -> None:
     prev_right_encoder = current_right_encoder
 
 
+# ── Metrics recorder ──────────────────────────────────────────────────────
+recorder = MetricsRecorder(
+    trial_id         = _args.trial,
+    planner_name     = "traversability_apf",
+    corridor_type    = _args.corridor,
+    robot_half_width = ROBOT_WIDTH_M / 2,
+    output_file      = _args.output,
+    timeout          = 30.0,
+)
+
 # ── Main control loop ─────────────────────────────────────────────────────
-while True:
-    # Acquire ONE scan — shared by both APF and width estimator
-    if not laser.doProcessSimple(scan):
-        continue
+_trial_finished = False   # guard so finish() is never called twice
 
-    point_cloud, repulse_cloud = process_lidar(scan)
-    if point_cloud is None:
-        continue
+try:
+    while True:
+        # Acquire ONE scan — shared by both APF and width estimator
+        if not laser.doProcessSimple(scan):
+            continue
 
-    # --- Traversability-aware decision ---
-    width             = estimate_corridor_width(scan)
-    effective_repulse = get_repulse_strength(width)
+        point_cloud, repulse_cloud = process_lidar(scan)
+        if point_cloud is None:
+            continue
 
-    w_str = f"{width:.3f} m" if width is not None else "unknown"
-    print(f"corridor width: {w_str} | repulse_strength: {effective_repulse:.1f}")
+        # --- Traversability-aware decision ---
+        width             = estimate_corridor_width(scan)
+        effective_repulse = get_repulse_strength(width)
 
-    # --- APF with binary-switched repulsion ---
-    resultant_magnitude, resultant_angle = apf(
-        goal_position,
-        position,
-        point_cloud,
-        repulse_cloud,
-        d_star_goal,
-        attractive_strength,
-        q_star,
-        effective_repulse,      # <-- this is the only change vs remote_slam.py
-    )
+        w_str = f"{width:.3f} m" if width is not None else "unknown"
+        print(f"corridor width: {w_str} | repulse_strength: {effective_repulse:.1f}")
 
-    deadreckoning()
+        # --- APF with binary-switched repulsion ---
+        resultant_magnitude, resultant_angle = apf(
+            goal_position,
+            position,
+            point_cloud,
+            repulse_cloud,
+            d_star_goal,
+            attractive_strength,
+            q_star,
+            effective_repulse,      # <-- this is the only change vs remote_slam.py
+        )
 
-    bot.set_motor(0, resultant_magnitude, 0, resultant_magnitude)
-    bot.set_pwm_servo(1, resultant_angle)
+        deadreckoning()
 
-# ── Cleanup ───────────────────────────────────────────────────────────────
-laser.turnOff()
-laser.disconnecting()
+        # --- Metrics update ---
+        recorder.update(resultant_magnitude, scan, pos_xy=position)
+
+        # --- Timeout check ---
+        if recorder.timed_out():
+            print("[timeout] 30 s elapsed — marking trial as failed.")
+            recorder.finish(success=False)
+            _trial_finished = True
+            break
+
+        # --- Goal reached check ---
+        dist_to_goal = math.hypot(goal_position[0] - position[0],
+                                  goal_position[1] - position[1])
+        if dist_to_goal < GOAL_THRESHOLD:
+            print(f"[goal] Reached goal (distance: {dist_to_goal:.3f} m) — stopping.")
+            recorder.finish(success=True)
+            _trial_finished = True
+            break
+
+        bot.set_motor(0, resultant_magnitude, 0, resultant_magnitude)
+        bot.set_pwm_servo(1, resultant_angle)
+
+        # ── Send telemetry to viz_server.py (fire-and-forget, never blocks loop) ──
+        try:
+            _rep_x = repulse_cloud[0].tolist() if repulse_cloud.size > 0 else []
+            _rep_y = repulse_cloud[1].tolist() if repulse_cloud.size > 0 else []
+            _payload = json.dumps({
+                "scan_x": point_cloud[0].tolist(),
+                "scan_y": point_cloud[1].tolist(),
+                "rep_x":  _rep_x,
+                "rep_y":  _rep_y,
+                "pos":    position.tolist(),
+                "goal":   goal_position,
+                "width":  width,
+                "eff_rep": float(effective_repulse),
+                "mag":    float(resultant_magnitude),
+                "servo":  float(resultant_angle),
+            }).encode()
+            _viz_sock.sendto(_payload, ("127.0.0.1", 5001))
+        except Exception:
+            pass  # viz is optional — never interrupt the control loop
+
+except KeyboardInterrupt:
+    print("\n[stop] Ctrl+C received — stopping robot.")
+    if not _trial_finished:
+        recorder.finish(success=False)
+        _trial_finished = True
+
+finally:
+    # ── Cleanup ───────────────────────────────────────────────────────────
+    bot.set_motor(0, 0, 0, 0)       # all motors off
+    bot.set_pwm_servo(1, 90)        # servo to centre (straight)
+    print("[stop] Motors off, servo centred.")
+    laser.turnOff()
+    laser.disconnecting()
+    _viz_proc.terminate()
