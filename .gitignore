@@ -90,3 +90,6 @@ Desktop.ini
 .idea/
 *.sublime-workspace
 *.sublime-project
+
+# Run logs (large, not for version control)
+run_log.jsonl

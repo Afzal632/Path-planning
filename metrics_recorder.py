@@ -13,7 +13,7 @@ Usage
         trial_id=1,
         planner_name="traversability_apf",
         corridor_type="parallel_40cm",
-        robot_half_width=0.165,        # metres  (half of 0.33 m chassis)
+        robot_half_width=0.095,        # metres  (half of 0.19 m chassis)
         output_file="metrics_log.csv",
         timeout=60.0,                  # seconds before trial is marked failed
     )
@@ -34,9 +34,12 @@ CSV columns
 
 Metric definitions (literature-aligned)
 ----------------------------------------
-Oscillation  — each episode where magnitude drops below OSCILLATION_THRESHOLD
-               then recovers above it counts as one oscillation event.
-               Threshold = 3.0 (on the 0-35 APF magnitude scale).
+Oscillation  — two sub-types, both increment the same counter:
+               (a) Speed oscillation: magnitude drops below OSCILLATION_THRESHOLD
+                   then recovers above it.  Threshold = 3.0 (0-35 scale).
+               (b) Angular oscillation: servo angle crosses SERVO_DEADBAND (10°)
+                   from one side to the other (left→right or right→left).
+                   Captures wild turns that stay at high speed.
 
 Stall        — magnitude stays below OSCILLATION_THRESHOLD continuously for
                >= STALL_DURATION seconds.  Each such episode = one stall.
@@ -57,6 +60,8 @@ class MetricsRecorder:
 
     OSCILLATION_THRESHOLD = 3.0   # APF magnitude below this = "not moving meaningfully"
     STALL_DURATION        = 2.0   # seconds continuously below threshold = one stall
+    SERVO_NEUTRAL         = 90    # degrees — straight ahead
+    SERVO_DEADBAND        = 10    # degrees — ignore small steering corrections
 
     # ── Construction ──────────────────────────────────────────────────────
     def __init__(
@@ -86,6 +91,9 @@ class MetricsRecorder:
         # oscillation state — tracks one complete dip-and-recover cycle
         self._was_below = False
 
+        # angular oscillation state — tracks servo direction reversals
+        self._servo_dir = None   # last confirmed direction: 'L' | 'R' | None
+
         # stall state — APF magnitude dip
         self._below_since   = None   # monotonic time when we dropped below threshold
         self._stall_counted = False  # True once the current episode is already counted
@@ -96,18 +104,23 @@ class MetricsRecorder:
         self._pos_stall_counted  = False  # avoid double-counting one continuous freeze
 
     # ── Called once per control loop tick ─────────────────────────────────
-    def update(self, magnitude, scan, pos_xy=None):
+    def update(self, magnitude, scan, pos_xy=None, servo_angle=None):
         """
         Parameters
         ----------
         magnitude : float
             APF resultant_magnitude (0-35 scale) for this tick.
+            For DWA, pass motor_mag (already on the same 0-35 scale).
         scan : ydlidar.LaserScan
             Raw scan object; .points iterable with .range attribute.
         pos_xy : (float, float) or None
             Current (x, y) position in metres from dead reckoning.
             When supplied, a position-freeze stall is detected if the robot
             does not move more than 1 cm for >= STALL_DURATION seconds.
+        servo_angle : float or None
+            Servo angle in degrees (0-180, 90 = straight ahead).
+            When supplied, direction reversals beyond SERVO_DEADBAND are
+            counted as angular oscillations (captures wild turns at speed).
         """
         now   = time.monotonic()
         below = magnitude < self.OSCILLATION_THRESHOLD
@@ -116,11 +129,24 @@ class MetricsRecorder:
         if self._move_start is None and not below:
             self._move_start = now
 
-        # --- Oscillation ---
-        # A full oscillation = was below → now above (one dip completed)
+        # --- Speed oscillation ---
+        # A full speed oscillation = was below → now above (one dip completed)
         if self._was_below and not below:
             self._oscillation_count += 1
         self._was_below = below
+
+        # --- Angular oscillation (servo direction reversal) ---
+        if servo_angle is not None:
+            if servo_angle > self.SERVO_NEUTRAL + self.SERVO_DEADBAND:
+                cur_dir = 'L'
+            elif servo_angle < self.SERVO_NEUTRAL - self.SERVO_DEADBAND:
+                cur_dir = 'R'
+            else:
+                cur_dir = None  # within deadband — straight-ish, ignore
+            if cur_dir is not None:
+                if self._servo_dir is not None and cur_dir != self._servo_dir:
+                    self._oscillation_count += 1
+                self._servo_dir = cur_dir
 
         # --- Stall ---
         if below:
@@ -155,9 +181,10 @@ class MetricsRecorder:
                     self._pos_stall_counted = True
 
         # --- Min clearance ---
+        _min_r = self.robot_half_width + 0.01   # exclude robot body returns
         for point in scan.points:
             r = point.range
-            if 0.09 < r < 32.0:
+            if _min_r < r < 32.0:
                 clearance = r - self.robot_half_width
                 if clearance < self._min_clearance_m:
                     self._min_clearance_m = clearance

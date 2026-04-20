@@ -27,9 +27,12 @@ from metrics_recorder import MetricsRecorder
 
 # ── CLI arguments ─────────────────────────────────────────────────────────
 _parser = argparse.ArgumentParser()
-_parser.add_argument("--trial",    type=int,   default=1,                    help="Trial number")
-_parser.add_argument("--corridor", type=str,   default="unknown",            help="Corridor type e.g. parallel_40cm")
-_parser.add_argument("--output",   type=str,   default="metrics_log.csv",    help="CSV output file")
+_parser.add_argument("--trial",     type=int,   default=1,                    help="Trial number")
+_parser.add_argument("--corridor",  type=str,   default="unknown",            help="Corridor type e.g. parallel_40cm")
+_parser.add_argument("--output",    type=str,   default="metrics_log.csv",    help="CSV output file")
+_parser.add_argument("--waypoints", type=str,   default="[[0.0, 2.5]]",
+                     help='JSON list of [x,y] waypoints e.g. \'[[0,1.1],[1.5,1.5]]\'')
+_parser.add_argument("--timeout",   type=float, default=30.0,                 help="Trial timeout in seconds")
 _args = _parser.parse_args()
 
 # ── Live visualiser (viz_plot.py) — launched automatically ────────────────────
@@ -97,9 +100,13 @@ q_star              = 0.3 #0.8
 repulse_strength    = 9
 d_star_goal         = 0.8
 attractive_strength = 100
-goal_position       = [0.0, 2.5]
-GOAL_THRESHOLD      = 0.15  # metres — robot stops when within this distance
 ROBOT_HALF_WIDTH    = 0.095 # metres (half of 0.19 m chassis)
+
+# ── Waypoint-based navigation ─────────────────────────────────────────────
+WAYPOINTS         = json.loads(_args.waypoints)
+_current_wp_idx   = 0
+goal_position     = list(WAYPOINTS[0])
+GOAL_THRESHOLD    = 0.30  # metres — also used as inter-waypoint acceptance radius
 
 
 # ── Metrics recorder ──────────────────────────────────────────────────────
@@ -109,7 +116,7 @@ recorder = MetricsRecorder(
     corridor_type    = _args.corridor,
     robot_half_width = ROBOT_HALF_WIDTH,
     output_file      = _args.output,
-    timeout          = 30.0,
+    timeout          = _args.timeout,
 )
 
 # ── LiDAR → APF arrays ───────────────────────────────────────────────────
@@ -205,7 +212,7 @@ try:
         deadreckoning()
 
         # --- Metrics update ---
-        recorder.update(resultant_magnitude, scan, pos_xy=position)
+        recorder.update(resultant_magnitude, scan, pos_xy=position, servo_angle=resultant_angle)
 
         # --- Timeout check ---
         if recorder.timed_out():
@@ -214,14 +221,19 @@ try:
             _trial_finished = True
             break
 
-        # --- Goal reached check ---
+        # --- Waypoint / goal check ---
         dist_to_goal = math.hypot(goal_position[0] - position[0],
                                   goal_position[1] - position[1])
         if dist_to_goal < GOAL_THRESHOLD:
-            print(f"[goal] Reached goal (distance: {dist_to_goal:.3f} m) — stopping.")
-            recorder.finish(success=True)
-            _trial_finished = True
-            break
+            if _current_wp_idx < len(WAYPOINTS) - 1:
+                _current_wp_idx += 1
+                goal_position[:] = WAYPOINTS[_current_wp_idx]
+                print(f"[wp] Waypoint reached — advancing to [{goal_position[0]:.2f}, {goal_position[1]:.2f}]")
+            else:
+                print(f"[goal] Reached final goal (distance: {dist_to_goal:.3f} m) — stopping.")
+                recorder.finish(success=True)
+                _trial_finished = True
+                break
 
         bot.set_motor(0, resultant_magnitude, 0, resultant_magnitude)
         bot.set_pwm_servo(1, resultant_angle)

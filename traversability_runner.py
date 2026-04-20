@@ -33,9 +33,12 @@ from metrics_recorder import MetricsRecorder
 
 # ── CLI arguments ─────────────────────────────────────────────────────────
 _parser = argparse.ArgumentParser()
-_parser.add_argument("--trial",    type=int,   default=1,                    help="Trial number")
-_parser.add_argument("--corridor", type=str,   default="unknown",            help="Corridor type e.g. parallel_40cm")
-_parser.add_argument("--output",   type=str,   default="metrics_log.csv",    help="CSV output file")
+_parser.add_argument("--trial",     type=int,   default=1,                    help="Trial number")
+_parser.add_argument("--corridor",  type=str,   default="unknown",            help="Corridor type e.g. parallel_40cm")
+_parser.add_argument("--output",    type=str,   default="metrics_log.csv",    help="CSV output file")
+_parser.add_argument("--waypoints", type=str,   default="[[0.0, 2.5]]",
+                     help='JSON list of [x,y] waypoints e.g. \'[[0,1.1],[1.5,1.5]]\'')
+_parser.add_argument("--timeout",   type=float, default=30.0,                 help="Trial timeout in seconds")
 _args = _parser.parse_args()
 
 # ── Live visualiser (viz_plot.py) — launched automatically ────────────────────
@@ -106,31 +109,96 @@ robot_running: bool    = False
 yaw_final              = yaw
 yaw_init               = yaw
 
-# ── APF parameters (same as remote_slam.py) ───────────────────────────────
-q_star              = 0.8
-repulse_strength    = 9
+# ── APF parameters ────────────────────────────────────────────────────────
+# Both Q* and η (repulse_strength) are switched by the traversability logic.
+#
+# WIDE mode  (traversable corridor, width > TRAVERSE_THRESHOLD):
+#   Q_STAR_WIDE = 0.20 m  — walls within 20cm trigger repulsion (provides
+#                           centering in 30cm corridors where walls are at 15cm).
+#   ETA_WIDE    = 2       — gentle η so 300+ wall points don't overwhelm
+#                           attraction; corrects drift without oscillation.
+#
+# NARROW mode (blocked / impassable):
+#   Q_STAR_NARROW = 0.35 m — walls repel from farther away.
+#   ETA_NARROW    = 9      — strong η keeps robot away from tight gaps.
+Q_STAR_WIDE         = 0.20   # metres — reverted to pre-bend-corridor value (2026-04-20)
+Q_STAR_NARROW       = 0.35   # metres — impassable / unknown
+ETA_WIDE            = 2      # η in traversable corridor — reverted to pre-bend-corridor value (2026-04-20)
+ETA_NARROW          = 9      # η when passage is blocked — strong avoidance
+q_star              = Q_STAR_NARROW   # initialise to safe default
+_q_star_latched     = False           # once True, stays at Q_STAR_NARROW for the rest of the trial
 d_star_goal         = 0.8
 attractive_strength = 100
-goal_position       = [0.0, 2.5]
-GOAL_THRESHOLD      = 0.15  # metres — robot stops when within this distance
+# ── Waypoint-based navigation ─────────────────────────────────────────────
+# Pass --waypoints '[[0.0,1.1],[1.5,1.5]]' for bend corridors.
+# Single-waypoint default keeps straight-corridor behaviour unchanged.
+WAYPOINTS         = json.loads(_args.waypoints)  # list of [x, y]
+_current_wp_idx   = 0
+goal_position     = list(WAYPOINTS[0])           # mutable — updated as waypoints advance
+GOAL_THRESHOLD    = 0.30  # metres — also used as inter-waypoint acceptance radius
 
 # ── Traversability parameters ─────────────────────────────────────────────
 ROBOT_WIDTH_M = 0.19   # physical robot width in metres
 SAFETY_MARGIN = 0.05   # 5 cm buffer (paper: w_robot + 0.05 m)
 TRAVERSE_THRESHOLD = ROBOT_WIDTH_M + SAFETY_MARGIN  # 0.24 m
 WIDTH_WINDOW  = 10     # rolling average window (same as narrow.py default)
-LOG_SIGMA     = 0.5    # LoG smoothing sigma  (matches narrow.py)
-LOG_THRESHOLD = 0.05   # LoG edge strength threshold (matches narrow.py)
+LOG_SIGMA     = 0.5    # LoG smoothing sigma
+LOG_THRESHOLD = 0.05   # LoG edge strength threshold (paper value)
 DISTANCE_MAX  = 3.0    # max range considered for width estimation (metres)
 
 _width_history: list = []
 _last_width = None
 
+FORWARD_ANGLE_DEG = 180.0   # LIDAR angle=180° is robot forward
+
+
+# ── Three independent width estimators ───────────────────────────────────
+def _law_of_cosines(left_edge, right_edge):
+    la, lr, _ = left_edge
+    ra, rr, _ = right_edge
+    delta = math.radians(ra - la)
+    return math.sqrt(lr**2 + rr**2 - 2 * lr * rr * math.cos(delta))
+
+
+def _chord_length(left_edge, right_edge):
+    la, lr, _ = left_edge
+    ra, rr, _ = right_edge
+    r_avg = (lr + rr) / 2
+    delta = abs(math.radians(ra) - math.radians(la))
+    return 2 * r_avg * math.sin(delta / 2)
+
+
+def _cartesian_distance(left_edge, right_edge):
+    la, lr, _ = left_edge
+    ra, rr, _ = right_edge
+    lx = lr * math.cos(math.radians(la))
+    ly = lr * math.sin(math.radians(la))
+    rx = rr * math.cos(math.radians(ra))
+    ry = rr * math.sin(math.radians(ra))
+    return math.hypot(lx - rx, ly - ry)
+
+
+def _trimmed_mean(w1, w2, w3):
+    """Drop the estimate furthest from the median; average the remaining two."""
+    s = sorted([w1, w2, w3])
+    if (s[1] - s[0]) >= (s[2] - s[1]):
+        return (s[1] + s[2]) / 2   # low outlier dropped
+    else:
+        return (s[0] + s[1]) / 2   # high outlier dropped
+
 
 # ── Width estimation ──────────────────────────────────────────────────────
 def estimate_corridor_width(scan):
     """
-    Estimate corridor width from the current scan using narrow.py functions.
+    Estimate corridor width from the current scan.
+
+    Fixes vs original:
+      1. Edges are split into left-of-forward (<180°) and right-of-forward
+         (>180°) groups. The strongest edge from each side is selected,
+         guaranteeing one wall per side (prevents two edges from the same wall
+         producing a near-zero width reading).
+      2. Width is computed by all three methods (Law of Cosines, chord length,
+         Cartesian distance) and combined via trimmed mean, matching the paper.
 
     Returns a rolling-average width in metres, or None when not enough
     edge data is available (open space, sensor noise, first N ticks).
@@ -140,24 +208,38 @@ def estimate_corridor_width(scan):
     angles, distances = get_scan_data(scan, distance_max=DISTANCE_MAX)
 
     if len(angles) < 3:
-        return _last_width  # not enough points in forward cone
+        return _last_width
 
     _, _, edges = compute_log_edge_detection(
         angles, distances, sigma=LOG_SIGMA, threshold=LOG_THRESHOLD
     )
 
     if len(edges) < 2:
-        return _last_width  # no clear edges detected
-
-    # Take the two strongest edges, then order them left → right by angle
-    top2 = sorted(edges, key=lambda e: e[2], reverse=True)[:2]
-    top2 = sorted(top2, key=lambda e: e[0])
-
-    left_edge, right_edge = top2[0], top2[1]
-
-    w = channel_width(left_edge, right_edge)
-    if w is None:
         return _last_width
+
+    # ── Split edges by which side of forward (180°) they fall on ──────────
+    left_candidates  = [e for e in edges if e[0] < FORWARD_ANGLE_DEG]
+    right_candidates = [e for e in edges if e[0] > FORWARD_ANGLE_DEG]
+
+    if not left_candidates or not right_candidates:
+        return _last_width  # can't see both walls
+
+    # Strongest edge from each side
+    left_edge  = max(left_candidates,  key=lambda e: e[2])
+    right_edge = max(right_candidates, key=lambda e: e[2])
+
+    # ── Three independent width estimates + trimmed mean ───────────────────
+    try:
+        w_cos   = _law_of_cosines(left_edge, right_edge)
+        w_chord = _chord_length(left_edge, right_edge)
+        w_cart  = _cartesian_distance(left_edge, right_edge)
+    except Exception:
+        return _last_width
+
+    if any(w <= 0 or w > 5.0 for w in (w_cos, w_chord, w_cart)):
+        return _last_width  # sanity check — discard physically impossible values
+
+    w = _trimmed_mean(w_cos, w_chord, w_cart)
 
     _width_history.append(w)
     if len(_width_history) > WIDTH_WINDOW:
@@ -167,28 +249,38 @@ def estimate_corridor_width(scan):
     return _last_width
 
 
-# ── Binary traversability switch ──────────────────────────────────────────
-def get_repulse_strength(width):
+# ── Binary traversability switch (matches paper Eq. 5) ────────────────────
+def get_effective_params(width):
     """
-    Binary switch — the core contribution.
+    Binary switch on both Q* and η — matches paper Eq. 5.
 
-      Traversable (width > robot width) → repulsion OFF  → robot drives through
-      Not traversable or unknown        → repulsion ON   → robot avoids
+      Traversable (width > TRAVERSE_THRESHOLD):
+        Q* = Q_STAR_WIDE (0.20 m), η = ETA_WIDE (2)
+        Gentle centering: walls in narrow corridors push robot to centre
+        without overwhelming the attractive force.
 
-    There is no continuous gain tuning here; the decision is discrete.
+      Not traversable / unknown:
+        Q* = Q_STAR_NARROW (0.35 m), η = ETA_NARROW (9)
+        Strong avoidance: robot steers away from tight gaps.
+
+    Once narrow corridor detected, latched at NARROW for the rest of trial.
     """
-    if width is not None and width > TRAVERSE_THRESHOLD:
-        return 0.0           # passage is safe: disable wall repulsion
-    return repulse_strength  # obstacle / too narrow / no data: full repulsion
+    global _q_star_latched
+    if _q_star_latched:
+        return Q_STAR_NARROW, ETA_NARROW
+    if width is None or width > TRAVERSE_THRESHOLD:
+        return Q_STAR_WIDE, ETA_WIDE    # open / traversable
+    _q_star_latched = True
+    return Q_STAR_NARROW, ETA_NARROW
 
 
 # ── LiDAR → APF arrays ───────────────────────────────────────────────────
-def process_lidar(scan):
+def process_lidar(scan, q_star_val):
     """
     Convert an already-captured scan into point_cloud and repulse_cloud.
 
-    Separated from doProcessSimple so the same scan object can be reused
-    by estimate_corridor_width() without capturing a new scan.
+    q_star_val is passed explicitly so the repulse_cloud filter threshold
+    always matches the Q* used in apf() — same pattern as dynamic_q.py.
     """
     angle_list   = []
     range_list   = []
@@ -203,7 +295,7 @@ def process_lidar(scan):
 
         angle_list.append(-point.angle - math.pi / 2)
         range_list.append(point_range)
-        repulse_list.append(point_range < q_star)
+        repulse_list.append(point_range < q_star_val)
 
     if not angle_list:
         return None, None
@@ -262,7 +354,7 @@ recorder = MetricsRecorder(
     corridor_type    = _args.corridor,
     robot_half_width = ROBOT_WIDTH_M / 2,
     output_file      = _args.output,
-    timeout          = 30.0,
+    timeout          = _args.timeout,
 )
 
 # ── Main control loop ─────────────────────────────────────────────────────
@@ -274,18 +366,18 @@ try:
         if not laser.doProcessSimple(scan):
             continue
 
-        point_cloud, repulse_cloud = process_lidar(scan)
+        # --- Traversability-aware Q* and η decision ---
+        width                  = estimate_corridor_width(scan)
+        eff_q_star, eff_eta    = get_effective_params(width)
+
+        point_cloud, repulse_cloud = process_lidar(scan, eff_q_star)
         if point_cloud is None:
             continue
 
-        # --- Traversability-aware decision ---
-        width             = estimate_corridor_width(scan)
-        effective_repulse = get_repulse_strength(width)
-
         w_str = f"{width:.3f} m" if width is not None else "unknown"
-        print(f"corridor width: {w_str} | repulse_strength: {effective_repulse:.1f}")
+        print(f"corridor width: {w_str} | q_star: {eff_q_star:.2f} m | eta: {eff_eta}")
 
-        # --- APF with binary-switched repulsion ---
+        # --- APF with binary-switched Q* and η ---
         resultant_magnitude, resultant_angle = apf(
             goal_position,
             position,
@@ -293,14 +385,14 @@ try:
             repulse_cloud,
             d_star_goal,
             attractive_strength,
-            q_star,
-            effective_repulse,      # <-- this is the only change vs remote_slam.py
+            eff_q_star,   # switched: WIDE=0.20m / NARROW=0.35m
+            eff_eta,      # switched: WIDE=2 (gentle) / NARROW=9 (strong)
         )
 
         deadreckoning()
 
         # --- Metrics update ---
-        recorder.update(resultant_magnitude, scan, pos_xy=position)
+        recorder.update(resultant_magnitude, scan, pos_xy=position, servo_angle=resultant_angle)
 
         # --- Timeout check ---
         if recorder.timed_out():
@@ -309,14 +401,19 @@ try:
             _trial_finished = True
             break
 
-        # --- Goal reached check ---
+        # --- Waypoint / goal check ---
         dist_to_goal = math.hypot(goal_position[0] - position[0],
                                   goal_position[1] - position[1])
         if dist_to_goal < GOAL_THRESHOLD:
-            print(f"[goal] Reached goal (distance: {dist_to_goal:.3f} m) — stopping.")
-            recorder.finish(success=True)
-            _trial_finished = True
-            break
+            if _current_wp_idx < len(WAYPOINTS) - 1:
+                _current_wp_idx += 1
+                goal_position[:] = WAYPOINTS[_current_wp_idx]
+                print(f"[wp] Waypoint reached — advancing to [{goal_position[0]:.2f}, {goal_position[1]:.2f}]")
+            else:
+                print(f"[goal] Reached final goal (distance: {dist_to_goal:.3f} m) — stopping.")
+                recorder.finish(success=True)
+                _trial_finished = True
+                break
 
         bot.set_motor(0, resultant_magnitude, 0, resultant_magnitude)
         bot.set_pwm_servo(1, resultant_angle)
@@ -333,7 +430,8 @@ try:
                 "pos":    position.tolist(),
                 "goal":   goal_position,
                 "width":  width,
-                "eff_rep": float(effective_repulse),
+                "q_star": float(eff_q_star),
+                "eta":    float(eff_eta),
                 "mag":    float(resultant_magnitude),
                 "servo":  float(resultant_angle),
             }).encode()

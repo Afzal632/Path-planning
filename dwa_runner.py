@@ -35,9 +35,12 @@ from metrics_recorder import MetricsRecorder
 
 # ── CLI ───────────────────────────────────────────────────────────────────
 _parser = argparse.ArgumentParser()
-_parser.add_argument("--trial",    type=int,   default=1,                 help="Trial number")
-_parser.add_argument("--corridor", type=str,   default="unknown",         help="Corridor type")
-_parser.add_argument("--output",   type=str,   default="metrics_log.csv", help="CSV output file")
+_parser.add_argument("--trial",     type=int,   default=1,                 help="Trial number")
+_parser.add_argument("--corridor",  type=str,   default="unknown",         help="Corridor type")
+_parser.add_argument("--output",    type=str,   default="metrics_log.csv", help="CSV output file")
+_parser.add_argument("--waypoints", type=str,   default="[[0.0, 2.5]]",
+                     help='JSON list of [x,y] waypoints e.g. \'[[0,1.1],[1.5,1.5]]\'')
+_parser.add_argument("--timeout",   type=float, default=30.0,              help="Trial timeout in seconds")
 _args = _parser.parse_args()
 
 # ── Live visualiser (viz_plot.py) — launched automatically ───────────────
@@ -102,9 +105,13 @@ yaw_init               = yaw
 ROBOT_HALF_WIDTH = 0.095   # metres  (half of 0.19 m chassis)
 WHEELBASE_M      = 0.17    # metres  (Yahboom R2 approximate wheelbase)
 
-# ── Goal ──────────────────────────────────────────────────────────────────
-goal_position  = [0.0, 2.5]
-GOAL_THRESHOLD = 0.15   # metres
+# ── Goal / Waypoints ──────────────────────────────────────────────────────
+WAYPOINTS         = json.loads(_args.waypoints)
+_current_wp_idx   = 0
+goal_position     = list(WAYPOINTS[0])
+GOAL_THRESHOLD    = 0.40   # metres — larger than APF planners (0.30 m) because DWA
+                           #           stops MIN_CLEARANCE_M short of the exit wall and
+                           #           accumulates more x-drift during steering corrections
 
 # ──────────────────────────────────────────────────────────────────────────
 # DWA parameters  (conservative defaults — match ROS navigation stack)
@@ -125,7 +132,7 @@ W_SAMPLES    = 11      # number of angular velocity samples in window
 # Conservative default: robot inscribed radius + 0.10 m inflation buffer.
 # At a 24 cm corridor the side-wall clearance from robot centre is only
 # ~12 cm; all forward trajectories fail this check → DWA stalls.
-MIN_CLEARANCE_M = 0.20  # metres
+MIN_CLEARANCE_M = 0.12  # metres
 
 # Scoring weights (heading alignment, obstacle clearance, forward speed)
 W_HEADING   = 0.8
@@ -192,7 +199,7 @@ def get_obstacles(scan):
     for point in scan.points:
         r = point.range
         a = point.angle          # radians, 0=rear, π=forward
-        if r < 0.09 or r > 6.0:
+        if r < MIN_CLEARANCE_M or r > 6.0:   # exclude robot body / near-range artifact
             continue
         if -0.7 < a < 0.7:      # exclude rear blind spot (same as process_lidar)
             continue
@@ -321,7 +328,7 @@ recorder = MetricsRecorder(
     corridor_type    = _args.corridor,
     robot_half_width = ROBOT_HALF_WIDTH,
     output_file      = _args.output,
-    timeout          = 30.0,
+    timeout          = _args.timeout,
 )
 
 # ── Main control loop ─────────────────────────────────────────────────────
@@ -354,7 +361,7 @@ try:
         deadreckoning()
 
         # Use motor_mag as magnitude for metrics (same 0-35 scale as APF planners)
-        recorder.update(float(motor_mag), scan, pos_xy=position)
+        recorder.update(float(motor_mag), scan, pos_xy=position, servo_angle=float(servo_angle))
 
         if recorder.timed_out():
             print("[timeout] 30 s — marking trial failed.")
@@ -367,10 +374,15 @@ try:
             goal_position[1] - position[1],
         )
         if dist_to_goal < GOAL_THRESHOLD:
-            print(f"[goal] Reached goal ({dist_to_goal:.3f} m) — stopping.")
-            recorder.finish(success=True)
-            _trial_finished = True
-            break
+            if _current_wp_idx < len(WAYPOINTS) - 1:
+                _current_wp_idx += 1
+                goal_position[:] = WAYPOINTS[_current_wp_idx]
+                print(f"[wp] Waypoint reached — advancing to [{goal_position[0]:.2f}, {goal_position[1]:.2f}]")
+            else:
+                print(f"[goal] Reached final goal ({dist_to_goal:.3f} m) — stopping.")
+                recorder.finish(success=True)
+                _trial_finished = True
+                break
 
         bot.set_motor(0, motor_mag, 0, motor_mag)
         bot.set_pwm_servo(1, servo_angle)
