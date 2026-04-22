@@ -1,0 +1,109 @@
+How to run a trial
+===================
+
+Corridor types to use: parallel_40cm | parallel_20cm | converging | diverging
+
+─── Proposed method ───────────────────────────────────────────────────────
+python traversability_runner.py --trial 1 --corridor parallel_40cm --output metrics_log.csv
+
+─── Classical APF baseline ────────────────────────────────────────────────
+python original_apf.py --trial 1 --corridor parallel_40cm --output metrics_log.csv
+
+─── DWA baseline ──────────────────────────────────────────────────────────
+python dwa_runner.py --trial 1 --corridor parallel_40cm --output metrics_log.csv
+
+─── Analyse results after all trials ──────────────────────────────────────
+python analyse_results.py
+  → prints terminal table, saves results_figure.png and results_summary.txt
+
+─── Trial plan (professor requirement: one undeniable comparison experiment)
+Run each planner through each corridor shape.  Suggested: 3 trials per cell.
+
+  Corridor        | Planner                | Expected outcome
+  ----------------+------------------------+--------------------------------
+  parallel_40cm   | classical_apf          | stalls / oscillates at entrance
+  parallel_40cm   | dwa                    | stops — clearance check fails
+  parallel_40cm   | traversability_apf     | clean traversal
+  converging      | classical_apf          | stalls
+  converging      | dwa                    | stops
+  converging      | traversability_apf     | pass
+  diverging       | classical_apf          | stalls
+  diverging       | dwa                    | stops
+  diverging       | traversability_apf     | pass
+
+─── CSV columns ────────────────────────────────────────────────────────────
+trial_id, planner_name, corridor_type, success, time_to_goal_s,
+oscillation_count, stall_count, min_clearance_cm
+
+Example row (success):
+  1, traversability_apf, parallel_40cm, 1, 12.34, 2, 0, 8.5
+
+Example row (failed):
+  1, classical_apf, parallel_40cm, 0, -1.0, 7, 2, 3.1
+
+
+Run commands
+1. Converging corridor (60cm → 30cm) — no code change needed
+
+# Robot starts at [0,0], drives straight 2.5m through narrowing corridor
+python traversability_runner.py --trial 1 --corridor converging_60to30
+python original_apf.py          --trial 1 --corridor converging_60to30
+python dwa_runner.py            --trial 1 --corridor converging_60to30
+2. 90° bend (50cm wide, 1.5m per segment, right turn)
+Physical layout: robot starts heading forward (+y), corridor turns 90° right at ~1.5m.
+
+
+python traversability_runner.py --trial 1 --corridor bend_90deg \
+    --waypoints "[[0.0, 1.1], [1.5, 1.5]]" --timeout 45
+
+python original_apf.py --trial 1 --corridor bend_90deg \
+    --waypoints "[[0.0, 1.1], [1.5, 1.5]]" --timeout 45
+
+python dwa_runner.py --trial 1 --corridor bend_90deg \
+    --waypoints "[[0.0, 1.1], [1.5, 1.5]]" --timeout 45
+3. 130° bend (interior angle 130°, robot turns 50°)
+Physical layout: each wall segment = 1.22m, corridor width ~50cm.
+Robot starts 1.00m before the corridor entrance (open space approach).
+Interior angle 130° → turn angle = 50° right.
+
+Dead-reckoning coords (from robot start):
+  [0,    0.00]  robot start
+  [0,    1.00]  corridor entrance  (+1.00m approach)
+  [0,    2.22]  corner             (+1.22m first segment)
+  [0.93, 3.01]  final goal         (+1.22m at 50° right of +y)
+
+Waypoint 1 [0.0, 1.9]: intermediate — pulls robot straight through first
+  segment; triggers (within 0.30m) before corner at y=2.22, then goal
+  switches to [0.93, 3.01] so attractive force pulls robot around the bend.
+
+python traversability_runner.py --trial 1 --corridor bend_130deg \
+    --waypoints "[[0.0, 1.9], [0.93, 3.01]]" --timeout 45
+
+python original_apf.py --trial 1 --corridor bend_130deg \
+    --waypoints "[[0.0, 1.9], [0.93, 3.01]]" --timeout 45
+
+python dwa_runner.py --trial 1 --corridor bend_130deg \
+    --waypoints "[[0.0, 1.9], [0.93, 3.01]]" --timeout 45
+4. 150° bend (interior angle 150°, robot turns 30°)
+Physical layout: each wall segment = 1.22m, corridor width ~50cm.
+Robot starts 1.00m before the corridor entrance (open space approach).
+Interior angle 150° → turn angle = 30° right (shallower than 130° bend).
+
+Dead-reckoning coords (from robot start):
+  [0,    0.00]  robot start
+  [0,    1.00]  corridor entrance  (+1.00m approach)
+  [0,    2.22]  corner             (+1.22m first segment)
+  [0.61, 3.28]  final goal         (+1.22m at 30° right of +y)
+
+Waypoint 1 [0.0, 1.9]: same as 130° bend — pulls robot straight through first
+  segment; triggers (within 0.30m) before corner at y=2.22, then goal
+  switches to [0.61, 3.28] so attractive force pulls robot around the bend.
+
+python traversability_runner.py --trial 1 --corridor bend_150deg \
+    --waypoints "[[0.0, 1.9], [0.61, 3.28]]" --timeout 45
+
+python original_apf.py --trial 1 --corridor bend_150deg \
+    --waypoints "[[0.0, 1.9], [0.61, 3.28]]" --timeout 45
+
+python dwa_runner.py --trial 1 --corridor bend_150deg \
+    --waypoints "[[0.0, 1.9], [0.61, 3.28]]" --timeout 45
